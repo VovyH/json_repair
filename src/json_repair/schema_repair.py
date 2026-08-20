@@ -5,7 +5,7 @@ import importlib
 import json
 from typing import Any, Literal, cast
 
-from .parser_schema import array_schema_config, object_schema_config
+from .parser_schema import ArraySchemaConfig, array_schema_config, object_schema_config
 from .utils.constants import MISSING_VALUE, JSONReturnType, MissingValueType
 from .utils.pattern_properties import match_pattern_properties
 
@@ -244,6 +244,51 @@ class SchemaRepairer:
     def _can_salvage_list_as_object(self, schema: dict[str, Any]) -> bool:
         return self._allows_schema_type(schema, "object") and not self._allows_schema_type(schema, "array")
 
+    def _schema_allows_array_value(self, schema: object) -> bool:
+        schema = self.resolve_schema(schema)
+        if schema is True:
+            return True
+        if schema is False or not isinstance(schema, dict):
+            return False
+
+        for union_key in ("oneOf", "anyOf"):
+            subschemas = schema.get(union_key)
+            if isinstance(subschemas, list) and any(
+                self._schema_allows_array_value(subschema) for subschema in subschemas
+            ):
+                return True
+
+        if "allOf" in schema:
+            subschemas = schema["allOf"]
+            return isinstance(subschemas, list) and all(
+                self._schema_allows_array_value(subschema) for subschema in subschemas
+            )
+
+        return self._allows_schema_type(schema, "array")
+
+    def _should_unwrap_single_item_array_for_array_schema(
+        self,
+        items: list[Any],
+        schema_config: ArraySchemaConfig,
+    ) -> bool:
+        if self.schema_repair_mode != "salvage" or len(items) != 1 or not isinstance(items[0], list):
+            return False
+
+        items_schema = schema_config.items_schema
+        if items_schema is None:
+            return False
+        if isinstance(items_schema, list):
+            if not items_schema:
+                return False
+            return len(items_schema) != 1 or not self._schema_allows_array_value(items_schema[0])
+        return not self._schema_allows_array_value(items_schema)
+
+    def _log_single_item_array_unwrap(self, path: str, expected_type: str) -> None:
+        if path == "$" and expected_type == "object":
+            self._log("Unwrapped single-item root array to object while salvaging", path)
+            return
+        self._log("Unwrapped single-item array to match schema while salvaging", path)
+
     def repair_value(self, value: Any, schema: dict[str, Any] | bool | None, path: str) -> JSONReturnType:
         """Apply schema rules to a parsed value, including unions, coercions, and defaults."""
         schema = self.resolve_schema(schema)
@@ -286,7 +331,7 @@ class SchemaRepairer:
         elif expected_type == "array":
             repaired = self._repair_array(value, schema, path)
         elif isinstance(expected_type, str):
-            repaired = self._coerce_scalar(value, expected_type, path)
+            repaired = self._repair_scalar(value, expected_type, path)
         else:
             repaired = normalize_missing_values(value)
 
@@ -334,7 +379,7 @@ class SchemaRepairer:
             return self._repair_array(value, schema, path)
         if schema_type == "object":
             return self._repair_object(value, schema, path)
-        return self._coerce_scalar(value, schema_type, path)
+        return self._repair_scalar(value, schema_type, path)
 
     def _load_json_string_container(
         self,
@@ -377,6 +422,17 @@ class SchemaRepairer:
             items = [normalize_missing_values(value)]
         salvage_mode = self.schema_repair_mode == "salvage"
         schema_config = array_schema_config(schema)
+
+        if self._should_unwrap_single_item_array_for_array_schema(items, schema_config):
+            try:
+                unwrapped_items = self._repair_array(items[0], schema, path)
+            except SchemaDefinitionError:
+                raise
+            except ValueError:
+                pass
+            else:
+                self._log_single_item_array_unwrap(path, "array")
+                return unwrapped_items
 
         def repair_or_drop(raw_item: Any, item_schema: Any, item_path: str) -> tuple[bool, JSONReturnType]:
             try:
@@ -426,19 +482,26 @@ class SchemaRepairer:
             raise ValueError(f"Array at {path} does not meet minItems.")
         return items
 
+    def _salvage_list_as_object(self, value: list[Any], schema: dict[str, Any], path: str) -> JSONReturnType:
+        current: JSONReturnType = value
+        while isinstance(current, list):
+            mapped = self._map_list_to_object(current, schema, path)
+            if mapped is not None:
+                return mapped
+            if len(current) != 1 or not isinstance(current[0], (dict, list)):
+                break
+            expected_type = "object" if isinstance(current[0], dict) else "schema"
+            current = current[0]
+            self._log_single_item_array_unwrap(path, expected_type)
+        return current
+
     def _repair_object(self, value: Any, schema: dict[str, Any], path: str) -> JSONReturnType:
         if (
             self.schema_repair_mode == "salvage"
             and isinstance(value, list)
             and self._can_salvage_list_as_object(schema)
         ):
-            mapped = self._map_list_to_object(value, schema, path)
-            if mapped is not None:
-                value = mapped
-            elif path == "$" and len(value) == 1 and isinstance(value[0], dict):
-                # Conservatively unwrap the common root wrapper shape: [{...}] -> {...}.
-                value = value[0]
-                self._log("Unwrapped single-item root array to object while salvaging", path)
+            value = self._salvage_list_as_object(value, schema, path)
         value = self._load_json_string_container(
             value,
             dict,
@@ -627,6 +690,19 @@ class SchemaRepairer:
             return None
 
         raise ValueError(f"Cannot infer missing value at {path}.")
+
+    def _repair_scalar(self, value: Any, schema_type: str, path: str) -> JSONReturnType:
+        if self.schema_repair_mode == "salvage" and isinstance(value, list) and len(value) == 1:
+            try:
+                repaired = self._repair_scalar(value[0], schema_type, path)
+            except SchemaDefinitionError:
+                raise
+            except ValueError:
+                pass
+            else:
+                self._log_single_item_array_unwrap(path, schema_type)
+                return repaired
+        return self._coerce_scalar(value, schema_type, path)
 
     def _coerce_scalar(self, value: Any, schema_type: str, path: str) -> JSONReturnType:
         if schema_type == "string":

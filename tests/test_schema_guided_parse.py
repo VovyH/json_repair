@@ -920,6 +920,44 @@ def test_schema_salvage_mode_unwraps_root_single_item_array_and_fills_required_a
     )
 
 
+def test_schema_salvage_mode_unwraps_repeated_single_item_array_wrappers():
+    pytest.importorskip("jsonschema")
+    schema = {
+        "type": "object",
+        "properties": {
+            "payload": {
+                "type": "object",
+                "properties": {"name": {"type": "string"}},
+                "required": ["name"],
+            },
+            "count": {"type": "integer"},
+            "tags": {"type": "array", "items": {"type": "integer"}},
+            "rows": {"type": "array", "items": {"type": "array", "items": {"type": "integer"}}},
+        },
+        "required": ["payload", "count", "tags", "rows"],
+    }
+    raw = '[[{"payload": [[{"name": "ok"}]], "count": [[1]], "tags": [[1, "2"]], "rows": [[1, 2]]}]]'
+    expected = {
+        "payload": {"name": "ok"},
+        "count": 1,
+        "tags": [1, 2],
+        "rows": [[1, 2]],
+    }
+
+    with pytest.raises(ValueError, match=r"Expected object at \$, got list\."):
+        repair_json(raw, schema=schema, return_objects=True, schema_repair_mode="standard")
+
+    assert repair_json(raw, schema=schema, return_objects=True, schema_repair_mode="salvage") == expected
+
+    repaired_with_logs, logs = cast(
+        "tuple[object, list[dict[str, str]]]",
+        repair_json(raw, schema=schema, logging=True, schema_repair_mode="salvage"),
+    )
+    assert repaired_with_logs == expected
+    assert any(log["text"] == "Unwrapped single-item array to match schema while salvaging" for log in logs)
+    assert any(log["text"] == "Unwrapped single-item root array to object while salvaging" for log in logs)
+
+
 def test_schema_salvage_mode_fills_required_with_safe_inference_sources():
     pytest.importorskip("jsonschema")
     schema = {
